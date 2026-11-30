@@ -4,9 +4,11 @@ Bot de abertura de solicitações para o time de OfficeIT.
 Fluxo:
   1. Alguém digita /solicitar no canal permitido.
   2. O bot posta uma mensagem no canal, abre uma thread e entrevista a pessoa:
-     título -> descrição -> urgência.
-  3. Ao escolher a urgência, o bot cria a tarefa no ClickUp (status "não iniciada")
-     e responde na thread com o link da tarefa.
+     serviço (lista) -> título -> descrição.
+  3. Se o serviço tem SLA pré-configurado, a tarefa é criada direto com esse SLA.
+     Se o serviço for "Outros", o bot pede para a pessoa escolher a urgência (SLA).
+  4. O bot cria a tarefa no ClickUp (status "não iniciada") e responde na thread
+     com o link da tarefa.
 
 Menções ao bot (@OfficeIT Bot) não abrem solicitação: o bot apenas orienta a
 usar o comando /solicitar.
@@ -48,12 +50,29 @@ CLICKUP_STATUS = os.environ.get("CLICKUP_STATUS", "").strip()
 # Canal onde o /solicitar é permitido (ex.: C0123ABCD). Vazio = qualquer canal.
 SOLICITAR_CHANNEL_ID = os.environ.get("SOLICITAR_CHANNEL_ID", "").strip()
 
+# Níveis de urgência / SLA.
 # Prioridades do ClickUp: 1 = Urgent, 2 = High, 3 = Normal, 4 = Low
 URGENCIAS = {
     "urgente": {"label": "🔴 Urgente", "priority": 1, "hours": 2},
     "alta": {"label": "🟠 Alta", "priority": 2, "hours": 4},
     "media": {"label": "🟡 Média", "priority": 3, "hours": 6},
     "baixa": {"label": "🟢 Baixa", "priority": 4, "hours": 8},
+}
+
+# Catálogo de serviços. EDITE AQUI para refletir os serviços do seu time.
+#   - "label":   texto que aparece na lista (máx. ~60 caracteres)
+#   - "urgency": chave de URGENCIAS com o SLA do serviço,
+#                ou None para a pessoa escolher a urgência (caso "Outros")
+# A ordem aqui é a ordem em que aparecem na lista. Mantenha "outros" por último.
+SERVICOS = {
+    "internet": {"label": "Internet / Wi-Fi fora do ar", "urgency": "urgente"},
+    "acesso": {"label": "Acesso / senha / conta bloqueada", "urgency": "alta"},
+    "computador": {"label": "Notebook / computador com problema", "urgency": "alta"},
+    "sala": {"label": "Sala de reunião / videoconferência", "urgency": "alta"},
+    "impressora": {"label": "Impressora", "urgency": "media"},
+    "software": {"label": "Instalação de software", "urgency": "baixa"},
+    "perifericos": {"label": "Periféricos (mouse, teclado, headset, monitor)", "urgency": "baixa"},
+    "outros": {"label": "Outros", "urgency": None},
 }
 
 CANCEL_WORDS = {"cancelar", "cancel", "sair"}
@@ -68,12 +87,13 @@ sessions = {}
 # --------------------------------------------------------------------------- #
 # ClickUp
 # --------------------------------------------------------------------------- #
-def create_clickup_task(title, description, priority, requester, permalink, due_date_ms):
+def create_clickup_task(title, description, service, priority, requester, permalink, due_date_ms):
     url = f"https://api.clickup.com/api/v2/list/{CLICKUP_LIST_ID}/task"
     payload = {
         "name": title,
         "markdown_description": (
             f"{description}\n\n---\n"
+            f"**Serviço:** {service}\n"
             f"**Solicitante:** {requester}\n"
             f"**Origem (Slack):** {permalink}"
         ),
@@ -111,11 +131,38 @@ def reply(client, channel, thread_ts, text, blocks=None):
     )
 
 
+def service_blocks():
+    options = []
+    for key, info in SERVICOS.items():
+        if info["urgency"]:
+            sla = URGENCIAS[info["urgency"]]
+            text = f"{info['label']} · SLA {sla['hours']}h"
+        else:
+            text = f"{info['label']} · você escolhe o SLA"
+        options.append({"text": {"type": "plain_text", "text": text[:75]}, "value": key})
+
+    return [
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": "Qual *serviço* você precisa?"},
+            "accessory": {
+                "type": "static_select",
+                "action_id": "service_select",
+                "placeholder": {"type": "plain_text", "text": "Escolha um serviço"},
+                "options": options,
+            },
+        }
+    ]
+
+
 def urgency_blocks():
     return [
         {
             "type": "section",
-            "text": {"type": "mrkdwn", "text": "Qual é a *urgência* do problema?"},
+            "text": {
+                "type": "mrkdwn",
+                "text": "Como o serviço é *Outros*, escolha a *urgência* do problema:",
+            },
         },
         {
             "type": "actions",
@@ -144,6 +191,103 @@ def where_to_use():
     return "`/solicitar`"
 
 
+def get_action_session(client, body, expected_step):
+    """
+    Valida um clique (lista ou botão) e devolve o contexto da sessão,
+    ou None se o clique deve ser ignorado.
+    """
+    channel = body["channel"]["id"]
+    message_ts = body["message"]["ts"]
+    thread_ts = body["message"].get("thread_ts", message_ts)
+    user_id = body["user"]["id"]
+    key = (channel, thread_ts)
+    session = sessions.get(key)
+
+    logger.info("Clique (%s): user=%s key=%s", expected_step, user_id, key)
+
+    if not session:
+        # Sessão não encontrada: o bot reiniciou ou outra instância recebeu a solicitação
+        logger.warning(
+            "Clique sem sessão ativa: key=%s | sessões em memória=%s",
+            key, list(sessions),
+        )
+        client.chat_postEphemeral(
+            channel=channel,
+            user=user_id,
+            thread_ts=thread_ts,
+            text=(
+                "😕 Não encontrei essa solicitação em andamento (o bot pode ter reiniciado). "
+                f"Por favor, abra uma nova com {where_to_use()}."
+            ),
+        )
+        return None
+
+    if user_id != session["user"]:
+        client.chat_postEphemeral(
+            channel=channel,
+            user=user_id,
+            thread_ts=thread_ts,
+            text="Só quem iniciou a solicitação pode responder.",
+        )
+        return None
+
+    if session["step"] != expected_step:
+        # Clique fora de hora (ex.: clique duplo) — ignora
+        return None
+
+    return channel, message_ts, thread_ts, key, session, user_id
+
+
+def create_task_and_reply(client, channel, thread_ts, key, session, urgency_key):
+    """Cria a tarefa no ClickUp com o SLA escolhido e responde na thread."""
+    urgency = URGENCIAS[urgency_key]
+    data = session["data"]
+    service = SERVICOS[data["service"]]
+    user_id = session["user"]
+
+    deadline_ts = int(time.time()) + urgency["hours"] * 3600
+
+    try:
+        permalink = client.chat_getPermalink(channel=channel, message_ts=thread_ts)["permalink"]
+        user_info = client.users_info(user=user_id)["user"]
+        requester = user_info.get("real_name") or user_info.get("name") or user_id
+
+        task = create_clickup_task(
+            title=data["title"],
+            description=data["description"],
+            service=service["label"],
+            priority=urgency["priority"],
+            requester=requester,
+            permalink=permalink,
+            due_date_ms=deadline_ts * 1000,
+        )
+    except Exception:
+        logger.exception("Erro ao criar tarefa no ClickUp")
+        sessions.pop(key, None)
+        reply(
+            client,
+            channel,
+            thread_ts,
+            f"😕 Não consegui criar a tarefa no ClickUp. Tente novamente usando {where_to_use()} "
+            "ou avise o time de OfficeIT diretamente.",
+        )
+        return
+
+    sessions.pop(key, None)
+    reply(
+        client,
+        channel,
+        thread_ts,
+        f"✅ Solicitação registrada!\n"
+        f"*Serviço:* {service['label']}\n"
+        f"*Título:* {data['title']}\n"
+        f"*Urgência:* {urgency['label']} (SLA {urgency['hours']}h)\n"
+        f"*Prazo:* <!date^{deadline_ts}^{{date_short_pretty}} às {{time}}|{urgency['hours']}h>\n"
+        f"<{task['url']}|Ver tarefa no ClickUp>\n\n"
+        "O time de OfficeIT vai dar andamento. Obrigado!",
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Handlers
 # --------------------------------------------------------------------------- #
@@ -166,17 +310,17 @@ def start_request(ack, command, client):
     )
     thread_ts = msg["ts"]
 
-    sessions[(channel, thread_ts)] = {"user": user, "step": "title", "data": {}}
+    sessions[(channel, thread_ts)] = {"user": user, "step": "service", "data": {}}
     reply(
         client,
         channel,
         thread_ts,
         (
             f"Olá, <@{user}>! 👋 Vou abrir uma solicitação para o time de "
-            "OfficeIT. Se quiser desistir, é só digitar *cancelar*.\n\n"
-            "Primeiro: qual é o *título* do problema? (resuma em uma frase)"
+            "OfficeIT. Se quiser desistir, é só digitar *cancelar*."
         ),
     )
+    reply(client, channel, thread_ts, "Qual serviço você precisa?", blocks=service_blocks())
 
 
 @app.event("app_mention")
@@ -220,11 +364,22 @@ def handle_message(event, client):
         )
         return
 
+    step = session["step"]
+
+    if step == "service":
+        reply(client, channel, thread_ts, "Para o serviço, escolha uma opção na lista acima 👆")
+        return
+
+    if step == "urgency":
+        reply(client, channel, thread_ts, "Para a urgência, use os botões acima 👆")
+        return
+
+    if step == "creating":
+        return
+
     if not text:
         reply(client, channel, thread_ts, "Não consegui ler sua resposta. Pode escrever novamente?")
         return
-
-    step = session["step"]
 
     if step == "title":
         session["data"]["title"] = text
@@ -239,40 +394,71 @@ def handle_message(event, client):
 
     elif step == "description":
         session["data"]["description"] = text
-        session["step"] = "urgency"
-        reply(client, channel, thread_ts, "Qual é a urgência do problema?", blocks=urgency_blocks())
+        service = SERVICOS[session["data"]["service"]]
 
-    elif step == "urgency":
-        reply(client, channel, thread_ts, "Para a urgência, use os botões acima 👆")
+        if service["urgency"]:
+            # Serviço com SLA pré-configurado: cria a tarefa direto
+            session["step"] = "creating"
+            create_task_and_reply(client, channel, thread_ts, key, session, service["urgency"])
+        else:
+            # "Outros": a pessoa escolhe a urgência
+            session["step"] = "urgency"
+            reply(client, channel, thread_ts, "Qual é a urgência do problema?", blocks=urgency_blocks())
+
+
+@app.action("service_select")
+def handle_service(ack, body, action, client):
+    ack()
+
+    ctx = get_action_session(client, body, "service")
+    if not ctx:
+        return
+    channel, message_ts, thread_ts, key, session, user_id = ctx
+
+    service_key = action["selected_option"]["value"]
+    service = SERVICOS[service_key]
+    session["data"]["service"] = service_key
+    session["step"] = "title"
+
+    if service["urgency"]:
+        sla = URGENCIAS[service["urgency"]]
+        sla_text = f" · SLA {sla['label']} ({sla['hours']}h)"
+    else:
+        sla_text = ""
+
+    # Substitui a lista pela escolha feita
+    client.chat_update(
+        channel=channel,
+        ts=message_ts,
+        text=f"Serviço: {service['label']}",
+        blocks=[
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": f"Serviço: *{service['label']}*{sla_text}"},
+            }
+        ],
+    )
+
+    reply(
+        client,
+        channel,
+        thread_ts,
+        "Qual é o *título* do problema? (resuma em uma frase)",
+    )
 
 
 @app.action(re.compile(r"^urgency_"))
 def handle_urgency(ack, body, action, client):
     ack()
 
-    channel = body["channel"]["id"]
-    message_ts = body["message"]["ts"]
-    thread_ts = body["message"].get("thread_ts", message_ts)
-    user_id = body["user"]["id"]
-    key = (channel, thread_ts)
-    session = sessions.get(key)
-
-    if not session or session["step"] != "urgency":
+    ctx = get_action_session(client, body, "urgency")
+    if not ctx:
         return
+    channel, message_ts, thread_ts, key, session, user_id = ctx
 
-    if user_id != session["user"]:
-        client.chat_postEphemeral(
-            channel=channel,
-            user=user_id,
-            thread_ts=thread_ts,
-            text="Só quem iniciou a solicitação pode responder.",
-        )
-        return
-
-    urgency = URGENCIAS[action["value"]]
-    data = session["data"]
-
-    deadline_ts = int(time.time()) + urgency["hours"] * 3600
+    urgency_key = action["value"]
+    urgency = URGENCIAS[urgency_key]
+    session["step"] = "creating"
 
     # Substitui os botões pela escolha feita
     client.chat_update(
@@ -287,43 +473,7 @@ def handle_urgency(ack, body, action, client):
         ],
     )
 
-    try:
-        permalink = client.chat_getPermalink(channel=channel, message_ts=thread_ts)["permalink"]
-        user_info = client.users_info(user=user_id)["user"]
-        requester = user_info.get("real_name") or user_info.get("name") or user_id
-
-        task = create_clickup_task(
-            title=data["title"],
-            description=data["description"],
-            priority=urgency["priority"],
-            requester=requester,
-            permalink=permalink,
-            due_date_ms=deadline_ts * 1000,
-        )
-    except Exception:
-        logger.exception("Erro ao criar tarefa no ClickUp")
-        sessions.pop(key, None)
-        reply(
-            client,
-            channel,
-            thread_ts,
-            f"😕 Não consegui criar a tarefa no ClickUp. Tente novamente usando {where_to_use()} "
-            "ou avise o time de OfficeIT diretamente.",
-        )
-        return
-
-    sessions.pop(key, None)
-    reply(
-        client,
-        channel,
-        thread_ts,
-        f"✅ Solicitação registrada!\n"
-        f"*Título:* {data['title']}\n"
-        f"*Urgência:* {urgency['label']}\n"
-        f"*Prazo:* <!date^{deadline_ts}^{{date_short_pretty}} às {{time}}|{urgency['hours']}h>\n"
-        f"<{task['url']}|Ver tarefa no ClickUp>\n\n"
-        "O time de OfficeIT vai dar andamento. Obrigado!",
-    )
+    create_task_and_reply(client, channel, thread_ts, key, session, urgency_key)
 
 
 # --------------------------------------------------------------------------- #
