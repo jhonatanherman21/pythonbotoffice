@@ -2,22 +2,28 @@
 Bot de abertura de solicitações para o time de OfficeIT.
 
 Fluxo:
-  1. Alguém menciona o bot no canal (@OfficeIT Bot).
-  2. O bot abre uma thread e entrevista a pessoa: título -> descrição -> urgência.
+  1. Alguém digita /solicitar no canal permitido.
+  2. O bot posta uma mensagem no canal, abre uma thread e entrevista a pessoa:
+     título -> descrição -> urgência.
   3. Ao escolher a urgência, o bot cria a tarefa no ClickUp (status "não iniciada")
      e responde na thread com o link da tarefa.
+
+Menções ao bot (@OfficeIT Bot) não abrem solicitação: o bot apenas orienta a
+usar o comando /solicitar.
 """
 import logging
 import os
 import re
-
-import requests
 import time
-from dotenv import load_dotenv
+
 import certifi
+import requests
+from dotenv import load_dotenv
+
 os.environ.setdefault("SSL_CERT_FILE", certifi.where())
-from slack_bolt import App
-from slack_bolt.adapter.socket_mode import SocketModeHandler
+
+from slack_bolt import App  # noqa: E402
+from slack_bolt.adapter.socket_mode import SocketModeHandler  # noqa: E402
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -29,10 +35,18 @@ logger = logging.getLogger("officeit-bot")
 SLACK_BOT_TOKEN = os.environ["SLACK_BOT_TOKEN"]  # xoxb-...
 SLACK_APP_TOKEN = os.environ["SLACK_APP_TOKEN"]  # xapp-...
 CLICKUP_API_TOKEN = os.environ["CLICKUP_API_TOKEN"]  # pk_...
-CLICKUP_LIST_ID = os.environ["CLICKUP_LIST_ID"]
+
+# Aceita tanto o ID da lista (901423411733) quanto o ID de view (6-901423411733-2)
+_raw_list_id = os.environ["CLICKUP_LIST_ID"].strip()
+_m = re.fullmatch(r"\d+-(\d+)-\d+", _raw_list_id)
+CLICKUP_LIST_ID = _m.group(1) if _m else _raw_list_id
+
 # Nome EXATO do status "não iniciada" na sua lista (ex.: "to do", "open", "a fazer").
 # Se ficar vazio, o ClickUp usa o status padrão da lista.
 CLICKUP_STATUS = os.environ.get("CLICKUP_STATUS", "").strip()
+
+# Canal onde o /solicitar é permitido (ex.: C0123ABCD). Vazio = qualquer canal.
+SOLICITAR_CHANNEL_ID = os.environ.get("SOLICITAR_CHANNEL_ID", "").strip()
 
 # Prioridades do ClickUp: 1 = Urgent, 2 = High, 3 = Normal, 4 = Low
 URGENCIAS = {
@@ -86,7 +100,6 @@ def create_clickup_task(title, description, priority, requester, permalink, due_
         )
     response.raise_for_status()
     return response.json()
-    return response.json()
 
 
 # --------------------------------------------------------------------------- #
@@ -124,29 +137,56 @@ def clean_text(text):
     return re.sub(r"<@[A-Z0-9]+>", "", text or "").strip()
 
 
+def where_to_use():
+    """Texto que indica onde usar o comando."""
+    if SOLICITAR_CHANNEL_ID:
+        return f"`/solicitar` no canal <#{SOLICITAR_CHANNEL_ID}>"
+    return "`/solicitar`"
+
+
 # --------------------------------------------------------------------------- #
 # Handlers
 # --------------------------------------------------------------------------- #
-@app.event("app_mention")
-def start_interview(event, client):
-    channel = event["channel"]
-    thread_ts = event.get("thread_ts") or event["ts"]
-    key = (channel, thread_ts)
+@app.command("/solicitar")
+def start_request(ack, command, client):
+    channel = command["channel_id"]
+    user = command["user_id"]
 
-    # Já existe uma entrevista nesta thread: a resposta é tratada em handle_message
-    if key in sessions:
+    # Bloqueia o uso fora do canal permitido (mensagem só a pessoa vê)
+    if SOLICITAR_CHANNEL_ID and channel != SOLICITAR_CHANNEL_ID:
+        ack(f"O comando `/solicitar` só pode ser usado em <#{SOLICITAR_CHANNEL_ID}>.")
         return
 
-    sessions[key] = {"user": event["user"], "step": "title", "data": {}}
+    ack()
+
+    # O slash command não gera mensagem no canal, então o bot cria uma para abrir a thread
+    msg = client.chat_postMessage(
+        channel=channel,
+        text=f"🎫 <@{user}> abriu uma nova solicitação para o time de OfficeIT.",
+    )
+    thread_ts = msg["ts"]
+
+    sessions[(channel, thread_ts)] = {"user": user, "step": "title", "data": {}}
     reply(
         client,
         channel,
         thread_ts,
         (
-            f"Olá, <@{event['user']}>! 👋 Vou abrir uma solicitação para o time de "
+            f"Olá, <@{user}>! 👋 Vou abrir uma solicitação para o time de "
             "OfficeIT. Se quiser desistir, é só digitar *cancelar*.\n\n"
             "Primeiro: qual é o *título* do problema? (resuma em uma frase)"
         ),
+    )
+
+
+@app.event("app_mention")
+def redirect_mention(event, client):
+    # Menções não abrem mais solicitação: só orienta a usar o comando
+    client.chat_postEphemeral(
+        channel=event["channel"],
+        user=event["user"],
+        thread_ts=event.get("thread_ts"),
+        text=f"Para abrir uma solicitação, use o comando {where_to_use()}.",
     )
 
 
@@ -172,7 +212,12 @@ def handle_message(event, client):
 
     if text.lower() in CANCEL_WORDS:
         sessions.pop(key, None)
-        reply(client, channel, thread_ts, "Solicitação cancelada. Quando precisar, é só me chamar! 👍")
+        reply(
+            client,
+            channel,
+            thread_ts,
+            f"Solicitação cancelada. Quando precisar, é só usar {where_to_use()}! 👍",
+        )
         return
 
     if not text:
@@ -262,7 +307,7 @@ def handle_urgency(ack, body, action, client):
             client,
             channel,
             thread_ts,
-            "😕 Não consegui criar a tarefa no ClickUp. Tente novamente mencionando o bot "
+            f"😕 Não consegui criar a tarefa no ClickUp. Tente novamente usando {where_to_use()} "
             "ou avise o time de OfficeIT diretamente.",
         )
         return
