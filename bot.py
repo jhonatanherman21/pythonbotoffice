@@ -79,7 +79,13 @@ def create_clickup_task(title, description, priority, requester, permalink, due_
         },
         timeout=15,
     )
+    if not response.ok:
+        logger.error(
+            "ClickUp respondeu %s para %s: %s",
+            response.status_code, url, response.text,
+        )
     response.raise_for_status()
+    return response.json()
     return response.json()
 
 
