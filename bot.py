@@ -65,13 +65,15 @@ URGENCIAS = {
 #                ou None para a pessoa escolher a urgência (caso "Outros")
 # A ordem aqui é a ordem em que aparecem na lista. Mantenha "outros" por último.
 SERVICOS = {
-    "internet": {"label": "Internet / Wi-Fi fora do ar", "urgency": "urgente"},
-    "acesso": {"label": "Acesso / senha / conta bloqueada", "urgency": "alta"},
-    "computador": {"label": "Notebook / computador com problema", "urgency": "alta"},
-    "sala": {"label": "Sala de reunião / videoconferência", "urgency": "alta"},
-    "impressora": {"label": "Impressora", "urgency": "media"},
-    "software": {"label": "Instalação de software", "urgency": "baixa"},
-    "perifericos": {"label": "Periféricos (mouse, teclado, headset, monitor)", "urgency": "baixa"},
+    "pc_armazenamento": {"label": "Computador - Armazenamento Cheio", "urgency": "media"},
+    "pc_instalacao": {"label": "Computador - Instalação de Programas", "urgency": "baixa"},
+    "pc_lentidao": {"label": "Computador - Lentidão", "urgency": "baixa"},
+    "pc_nao_liga": {"label": "Computador - Não Liga", "urgency": "alta"},
+    "senha_reset": {"label": "Senha - Reset de Senha", "urgency": "alta"},
+    "perif_monitor_tela_preta": {"label": "Periféricos - Monitor tela preta", "urgency": "baixa"},
+    "perif_monitor_mal_contato": {"label": "Periféricos - Monitor mal contato", "urgency": "baixa"},
+    "perif_adaptador_usb": {"label": "Periféricos - Adaptador USB (problemas)", "urgency": "baixa"},
+    "perif_carregador": {"label": "Periféricos - Carregador não funciona", "urgency": "alta"},
     "outros": {"label": "Outros", "urgency": None},
 }
 
